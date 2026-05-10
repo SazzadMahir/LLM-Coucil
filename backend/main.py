@@ -10,6 +10,7 @@ import json
 import asyncio
 
 from . import storage
+from . import config
 from .council import run_full_council, generate_conversation_title, stage1_collect_responses, stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings
 
 app = FastAPI(title="LLM Council API")
@@ -50,10 +51,71 @@ class Conversation(BaseModel):
     messages: List[Dict[str, Any]]
 
 
+class DecideRequest(BaseModel):
+    """Request for stateless council decision."""
+    prompt: str
+    models: list[str] | None = None
+    chairman: str | None = None
+
+
 @app.get("/")
 async def root():
     """Health check endpoint."""
     return {"status": "ok", "service": "LLM Council API"}
+
+
+@app.get("/api/config")
+async def get_config():
+    """Return current configuration."""
+    return {
+        "council_models": config.COUNCIL_MODELS,
+        "chairman_model": config.CHAIRMAN_MODEL,
+        "version": "1.1.0",
+        "model_count": len(config.COUNCIL_MODELS),
+    }
+
+
+@app.post("/api/council/decide")
+async def council_decide(request: DecideRequest):
+    """
+    Stateless endpoint for programmatic callers (MAH, TestTeam).
+    Does NOT create a conversation. Accepts a prompt, runs all 3 stages,
+    returns the result directly.
+    """
+    models = request.models or config.COUNCIL_MODELS
+    chairman = request.chairman or config.CHAIRMAN_MODEL
+
+    # Temporarily override config for this request
+    original_models = config.COUNCIL_MODELS
+    original_chairman = config.CHAIRMAN_MODEL
+    try:
+        config.COUNCIL_MODELS = models
+        config.CHAIRMAN_MODEL = chairman
+
+        # Run all 3 stages
+        stage1 = await stage1_collect_responses(request.prompt)
+        stage2_rankings, label_to_model = await stage2_collect_rankings(
+            request.prompt, stage1
+        )
+        stage3 = await stage3_synthesize_final(
+            request.prompt, stage1, stage2_rankings
+        )
+        aggregate = calculate_aggregate_rankings(stage2_rankings, label_to_model)
+    finally:
+        config.COUNCIL_MODELS = original_models
+        config.CHAIRMAN_MODEL = original_chairman
+
+    return {
+        "stage1": stage1,
+        "stage2": stage2_rankings,
+        "stage3": stage3,
+        "metadata": {
+            "label_to_model": label_to_model,
+            "aggregate_rankings": aggregate,
+            "models_used": models,
+            "chairman": chairman,
+        },
+    }
 
 
 @app.get("/api/conversations", response_model=List[ConversationMetadata])
@@ -197,3 +259,54 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8001)
+
+
+# ============================================================
+# Phase 3 — Router (epsilon-greedy bandit, swap path for Ruflo Q-learning)
+# ============================================================
+from . import router as router_module
+
+_router_instance = None
+def _get_router():
+    global _router_instance
+    if _router_instance is None:
+        _router_instance = router_module.Router(all_models=config.COUNCIL_MODELS)
+    return _router_instance
+
+
+class RecommendRequest(BaseModel):
+    task_kind: str
+    candidates: list[str] | None = None
+    n: int = 3
+
+
+class FeedbackRequest(BaseModel):
+    decision_id: str
+    scores: dict
+
+
+@app.post('/api/router/recommend')
+async def router_recommend(req: RecommendRequest):
+    r = _get_router()
+    picks, decision_id, explanation = r.recommend(
+        task_kind=req.task_kind,
+        candidate_models=req.candidates,
+        n=req.n,
+    )
+    return {
+        'models': picks,
+        'decision_id': decision_id,
+        'explanation': explanation,
+    }
+
+
+@app.post('/api/router/feedback')
+async def router_feedback(req: FeedbackRequest):
+    r = _get_router()
+    return r.feedback(req.decision_id, req.scores)
+
+
+@app.get('/api/router/state')
+async def router_state(task_kind: str | None = None):
+    r = _get_router()
+    return r.stats(task_kind)
